@@ -1,0 +1,31 @@
+name: Code Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run peze gate
+        run: python peze_gate/review.py --base origin/${{ github.base_ref }}
+
+      - name: Show report in job summary
+        if: always()
+        run: cat REVIEW.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload review report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: REVIEW
+          path: REVIEW.md
