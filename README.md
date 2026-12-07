@@ -1,4 +1,4 @@
-# Code Gate
+# Peze
 
 Automated pull request quality and security gate that runs before human code review. It catches common security risks, syntax errors, and missing test coverage, producing a structured `REVIEW.md` report and verification checklist.
 
