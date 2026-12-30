@@ -5,17 +5,22 @@ Usage:
   python code_gate/review.py --base origin/main --test-cmd "pytest"
 
 Writes REVIEW.md and exits with code 1 if any BLOCK findings exist.
+All commands are run without a shell, with arguments passed as a list.
 """
 import argparse
+import ast
 import json
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+# Note: ".github" and "code_gate" are deliberately NOT skipped, so the gate
+# scans its own workflow and scanner code too.
 SKIP_DIRS = {
     ".git",
-    ".github",
     "node_modules",
     "target",
     "build",
@@ -23,9 +28,16 @@ SKIP_DIRS = {
     "__pycache__",
     ".venv",
     "venv",
-    "code_gate",
 }
-CODE_EXT = {".js", ".ts", ".jsx", ".tsx", ".java", ".py", ".html"}
+CODE_EXT = {".js", ".ts", ".jsx", ".tsx", ".java", ".py", ".html", ".json"}
+# Extensions treated as binary and excluded from the all-text secret scan.
+BINARY_EXT = {
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".mp3", ".wav", ".mp4", ".mov",
+    ".pdf", ".zip", ".gz", ".woff", ".woff2", ".ttf", ".class", ".pyc",
+    ".jar", ".exe", ".dll", ".so", ".dylib", ".bin",
+}
+MAX_SECRET_SCAN_BYTES = 1_000_000
+BASE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 DEP_FILES = {"pom.xml", "package.json", "requirements.txt", "build.gradle"}
 
 findings = []  # (severity, check, where, message)
@@ -37,15 +49,32 @@ def add(sev: str, check: str, where: str, msg: str) -> None:
     findings.append((sev, check, where, msg))
 
 
-def run(cmd: str, timeout: int = 600) -> tuple[int, str]:
-    """Run a shell command and return (exit_code, combined_output)."""
+def run(cmd: list[str], timeout: int = 600) -> tuple[int, str]:
+    """Run a command without a shell; return (exit_code, combined_output).
+
+    Arguments are passed as a list, so values such as file paths from a
+    pull request can never be interpreted as shell syntax.
+    """
+    if not cmd:
+        return 1, "empty command"
     try:
         p = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=timeout
+            cmd, shell=False, capture_output=True, text=True, timeout=timeout
         )
         return p.returncode, (p.stdout + p.stderr)
     except subprocess.TimeoutExpired:
         return 1, "command timed out"
+    except OSError as e:
+        return 1, f"could not run {cmd[0]}: {e}"
+
+
+def is_valid_base(base: str) -> bool:
+    """Only allow plain branch/tag/SHA-style refs for --base."""
+    return (
+        bool(BASE_REF_RE.match(base))
+        and not base.startswith("-")
+        and ".." not in base
+    )
 
 
 def is_skipped(path_str: str) -> bool:
@@ -55,14 +84,14 @@ def is_skipped(path_str: str) -> bool:
 # ---------- 1. Target File Discovery ----------
 def get_files(base: str) -> tuple[list[str], int, str]:
     """Return changed files vs base branch, or full repository scan if unavailable."""
-    code, out = run(f"git diff --name-only --diff-filter=ACMR {base}...HEAD")
+    code, out = run(["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD"])
     if code == 0:
         files = [
             f.strip()
             for f in out.splitlines()
             if f.strip() and not is_skipped(f.strip())
         ]
-        _, num = run(f"git diff --numstat {base}...HEAD")
+        _, num = run(["git", "diff", "--numstat", f"{base}...HEAD"])
         added = 0
         for line in num.splitlines():
             parts = line.split("\t")
@@ -99,7 +128,7 @@ SECRETS = [
 ]
 
 JS_TS_RULES = [
-    (r"\beval\s*\(", "BLOCK", "eval() executes arbitrary code"),
+    (r"\beval\s*\(", "BLOCK", "eval executes arbitrary code"),
     (r"document\.write\s*\(", "WARN", "document.write is unsafe and outdated"),
     (r"\.innerHTML\s*\+?=", "WARN", "innerHTML: verify user input is sanitized (XSS)"),
     (
@@ -133,7 +162,7 @@ RULES = {
     ],
     ".py": [
         (r"\b(eval|exec)\s*\(", "BLOCK", "eval/exec executes arbitrary code"),
-        (r"shell\s*=\s*True", "BLOCK", "shell=True enables command injection"),
+        (r"shell\s*=\s*True", "BLOCK", "running commands through a shell enables command injection"),
         (
             r"""execute\(\s*f["']|execute\([^)]*\+""",
             "BLOCK",
@@ -144,7 +173,8 @@ RULES = {
     ],
 }
 
-ALL_RULES = [(r"\b(TODO|FIXME|XXX)\b", "INFO", "leftover TODO/FIXME comment")]
+# Character classes below keep this file from matching its own rule.
+ALL_RULES = [(r"\b(T[O]DO|F[I]XME|X[X]X)\b", "INFO", "leftover to-do/fix-me comment")]
 
 MULTILINE = [
     (
@@ -164,16 +194,20 @@ def line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+def scan_secrets(path: str, text: str) -> None:
+    for pattern, label in SECRETS:
+        for m in re.finditer(pattern, text):
+            add("BLOCK", "secrets", f"{path}:{line_of(text, m.start())}", f"possible {label}")
+
+
 def scan_file(path: str) -> None:
-    ext = Path(path).suffix
+    ext = Path(path).suffix.lower()
     try:
         text = Path(path).read_text(errors="ignore")
     except OSError:
         return
 
-    for pattern, label in SECRETS:
-        for m in re.finditer(pattern, text):
-            add("BLOCK", "secrets", f"{path}:{line_of(text, m.start())}", f"possible {label}")
+    scan_secrets(path, text)
 
     for i, line in enumerate(text.splitlines(), 1):
         for pattern, sev, msg in RULES.get(ext, []) + ALL_RULES:
@@ -186,13 +220,19 @@ def scan_file(path: str) -> None:
                 add("WARN", "risky-code", f"{path}:{line_of(text, m.start())}", msg)
 
     if ext == ".js" and shutil.which("node"):
-        code, out = run(f'node --check "{path}"')
+        code, out = run(["node", "--check", path])
         if code:
             add("BLOCK", "syntax", path, "JavaScript syntax error: " + out.strip()[:200])
     elif ext == ".py":
-        code, out = run(f'python3 -m py_compile "{path}"')
-        if code:
-            add("BLOCK", "syntax", path, "Python syntax error: " + out.strip()[:200])
+        try:
+            ast.parse(text, filename=path)
+        except SyntaxError as e:
+            add("BLOCK", "syntax", path, f"Python syntax error: {e.msg} (line {e.lineno})")
+    elif ext == ".json":
+        try:
+            json.loads(text)
+        except ValueError as e:
+            add("BLOCK", "syntax", path, f"invalid JSON: {e}")
 
 
 def check_dependencies(path: str) -> None:
@@ -211,8 +251,7 @@ def check_dependencies(path: str) -> None:
             data = json.loads(text)
             deps = list(data.get("dependencies", {})) + list(data.get("devDependencies", {}))
         except ValueError:
-            add("BLOCK", "syntax", path, "package.json is not valid JSON")
-            return
+            return  # scan_file already reports invalid JSON
     elif name == "requirements.txt":
         deps = [
             re.split(r"[=<>!~\[", line.strip())[0].strip()
@@ -240,21 +279,45 @@ def check_dependencies(path: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run automated PR quality and security gate.")
     ap.add_argument("--base", default="origin/main", help="Base git ref for diff comparison")
-    ap.add_argument("--test-cmd", default="", help="Optional test command to execute")
+    ap.add_argument("--test-cmd", default="", help="Optional test command, run without a shell (pipes/redirects not supported)")
     ap.add_argument("--out", default="REVIEW.md", help="Output markdown report path")
     ap.add_argument("--max-added", type=int, default=400, help="Added line threshold warning")
     args = ap.parse_args()
 
+    if not is_valid_base(args.base):
+        print(
+            f"error: invalid --base ref {args.base!r}: use a plain branch, "
+            "tag, or SHA name (letters, digits, '.', '_', '-', '/')",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
     files, added, mode = get_files(args.base)
-    scan = [f for f in files if Path(f).suffix in CODE_EXT and Path(f).is_file()]
+    scan = [f for f in files if Path(f).suffix.lower() in CODE_EXT and Path(f).is_file()]
     for f in scan:
         scan_file(f)
+
+    # Secret-scan every other text file in scope (config, Markdown, .env,
+    # workflows, ...), not just source code. Binary files and very large
+    # files are skipped; files already scanned above are not re-reported.
+    already_scanned = set(scan)
+    for f in files:
+        if f in already_scanned or not Path(f).is_file():
+            continue
+        if Path(f).suffix.lower() in BINARY_EXT:
+            continue
+        try:
+            if Path(f).stat().st_size > MAX_SECRET_SCAN_BYTES:
+                continue
+            scan_secrets(f, Path(f).read_text(errors="ignore"))
+        except OSError:
+            continue
 
     for f in files:
         if Path(f).name in DEP_FILES and Path(f).is_file():
             check_dependencies(f)
 
-    src = [f for f in scan if not is_test(f) and Path(f).suffix != ".html"]
+    src = [f for f in scan if not is_test(f) and Path(f).suffix.lower() not in {".html", ".json"}]
     if src and not any(is_test(f) for f in files):
         add(
             "WARN",
@@ -272,11 +335,17 @@ def main() -> None:
 
     test_summary = "not run (no --test-cmd configured)"
     if args.test_cmd:
-        code, out = run(args.test_cmd)
-        test_summary = ("PASSED" if code == 0 else "FAILED") + f" `{args.test_cmd}`"
-        tail = "\n".join(out.strip().splitlines()[-25:])
-        if code:
-            add("BLOCK", "tests", args.test_cmd, "tests failed. Last output:\n" + tail)
+        try:
+            test_argv = shlex.split(args.test_cmd)
+        except ValueError as e:
+            test_argv = []
+            add("BLOCK", "tests", args.test_cmd, f"could not parse --test-cmd: {e}")
+        if test_argv:
+            code, out = run(test_argv)
+            test_summary = ("PASSED" if code == 0 else "FAILED") + f" `{args.test_cmd}`"
+            tail = "\n".join(out.strip().splitlines()[-25:])
+            if code:
+                add("BLOCK", "tests", args.test_cmd, "tests failed. Last output:\n" + tail)
 
     blocks = [f for f in findings if f[0] == "BLOCK"]
     warns = [f for f in findings if f[0] == "WARN"]
